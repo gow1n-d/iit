@@ -64,6 +64,13 @@ def put_json(endpoint, payload=None):
     except:
         return False
 
+def delete_json(endpoint):
+    try:
+        response = requests.delete(f"{API_URL}/{endpoint}", timeout=5)
+        return response.status_code == 200
+    except:
+        return False
+
 # --- SIDEBAR: ALERTS & CONFIG ---
 st.sidebar.title("🚨 Alert System")
 alerts = fetch_json("alerts?limit=5")
@@ -84,14 +91,28 @@ else:
 st.sidebar.markdown("---")
 st.sidebar.title("⚙️ Settings")
 auto_refresh = st.sidebar.checkbox("Auto-Refresh Live Monitor", value=True)
-model_selection = st.sidebar.selectbox("Active ML Model", ["xgboost", "random_forest"])
+model_selection = st.sidebar.selectbox(
+    "Active ML Model",
+    ["xgboost", "random_forest", "1d_cnn", "lstm", "cnn_lstm"],
+    help="Traditional models (XGBoost, RF) use single-sample snapshots. Deep learning models (CNN, LSTM, CNN-LSTM) use a sliding window of 10 timesteps."
+)
+
+st.sidebar.markdown("---")
+st.sidebar.title("🗄️ Database")
+if st.sidebar.button("🗑️ Clear All Data (Hard Reset)", type="secondary"):
+    if delete_json("control/reset"):
+        st.sidebar.success("Database wiped! All data cleared.")
+        time.sleep(0.5)
+        st.rerun()
+    else:
+        st.sidebar.error("Failed to reset database. Is the backend running?")
 
 # --- MAIN UI ---
 st.title("🔬 Advanced In-Situ Defect Detection Platform")
 st.markdown("Continuous Carbon Fiber 3D Printing Research Dashboard")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "📊 Analytics", "🧪 Experiments", "🔴 Live Monitor & Annotate", "🧠 Explainable AI", "📑 Quality & Reports", "📂 Batch & Pre-Print Analysis"
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "📊 Analytics", "🧪 Experiments", "🔴 Live Monitor & Annotate", "🧠 Explainable AI", "📑 Quality & Reports", "📂 Batch & Pre-Print Analysis", "🔄 Data Fusion & Comparison"
 ])
 
 # -------------------------------------
@@ -145,13 +166,33 @@ with tab2:
             e_flow = c1.number_input("Flow Rate (%)", value=100.0)
             e_infill = c2.number_input("Infill (%)", value=37.0)
             
+            st.markdown("**Active Sensors:**")
+            sc1, sc2, sc3 = st.columns(3)
+            sensor_temp = sc1.checkbox("Temperature", value=True)
+            sensor_tension = sc2.checkbox("Fiber Tension", value=True)
+            sensor_current = sc3.checkbox("Motor Current", value=True)
+            sensor_vib_x = sc1.checkbox("Vibration X", value=True)
+            sensor_vib_y = sc2.checkbox("Vibration Y", value=True)
+            sensor_vib_z = sc3.checkbox("Vibration Z", value=True)
+            
             e_notes = st.text_area("Notes")
             
+            # Append sensor config to notes
+            active_sensors = []
+            if sensor_temp: active_sensors.append("temp")
+            if sensor_tension: active_sensors.append("tension")
+            if sensor_current: active_sensors.append("current")
+            if sensor_vib_x: active_sensors.append("vib_x")
+            if sensor_vib_y: active_sensors.append("vib_y")
+            if sensor_vib_z: active_sensors.append("vib_z")
+            
             if st.form_submit_button("Create Experiment"):
+                sensor_note = f"[SENSORS: {','.join(active_sensors)}]"
+                full_notes = f"{sensor_note} {e_notes}" if e_notes else sensor_note
                 payload = {
                     "name": e_name, "material_type": e_mat, "operator_name": e_oper, "printer_name": e_print,
                     "nozzle_temperature": e_ntemp, "bed_temperature": e_btemp, "print_speed": e_speed,
-                    "layer_height": e_layer, "flow_rate": e_flow, "infill_percentage": e_infill, "notes": e_notes
+                    "layer_height": e_layer, "flow_rate": e_flow, "infill_percentage": e_infill, "notes": full_notes
                 }
                 if post_json("experiments", payload):
                     st.success("Experiment Created!")
@@ -193,6 +234,7 @@ with tab3:
     
     if is_logging:
         st.success(f"🔴 Live Data Collection Active (Experiment ID: {active_exp})")
+        st.info("💡 Note: Data is automatically being extracted and saved to real-time CSVs in the `data/` folder.")
     else:
         st.warning("⏸️ Data Collection Paused. Go to 'Experiments' tab to start an experiment.")
         
@@ -204,6 +246,11 @@ with tab3:
             rec = latest_data["record"]
             ml = latest_data["ml_analysis"]
             eng = latest_data.get("engineered_features", {})
+            
+            # Show model note if using DL
+            model_note = ml.get("model_note", None)
+            if model_note:
+                st.caption(f"🧠 {model_note}")
             
             # Metrics
             c1, c2, c3, c4, c5 = st.columns(5)
@@ -222,22 +269,77 @@ with tab3:
             chart_col, ann_col = st.columns([3, 1])
             
             with chart_col:
-                st.subheader("Live Sensor Streams")
+                st.subheader("Live Sensor Streams (Isolated)")
                 hist = fetch_json("data/history?minutes=1")
                 if hist:
                     df_hist = pd.DataFrame(hist)
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=df_hist['timestamp'], y=df_hist['temperature'], name='Temp', yaxis='y1'))
-                    fig.add_trace(go.Scatter(x=df_hist['timestamp'], y=df_hist['fiber_tension'], name='Tension', yaxis='y2'))
-                    fig.add_trace(go.Scatter(x=df_hist['timestamp'], y=df_hist['motor_current'], name='Current', yaxis='y3'))
                     
-                    fig.update_layout(
-                        height=400, template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0),
-                        yaxis=dict(title="Temp", side="left", position=0.0),
-                        yaxis2=dict(title="Tension", side="right", overlaying="y", position=0.9),
-                        yaxis3=dict(title="Current", side="right", overlaying="y", position=1.0)
+                    # --- Chart 1: Temperature ---
+                    fig_temp = go.Figure()
+                    fig_temp.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['temperature'],
+                        name='Temperature', line=dict(color='#ff6b6b', width=2),
+                        fill='tozeroy', fillcolor='rgba(255,107,107,0.1)'
+                    ))
+                    fig_temp.update_layout(
+                        height=220, template="plotly_dark",
+                        margin=dict(l=0, r=0, t=35, b=0),
+                        title="🌡️ Temperature (°C)",
+                        yaxis_title="°C"
                     )
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig_temp, use_container_width=True)
+                    
+                    # --- Chart 2: Fiber Tension ---
+                    fig_tension = go.Figure()
+                    fig_tension.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['fiber_tension'],
+                        name='Fiber Tension', line=dict(color='#51cf66', width=2),
+                        fill='tozeroy', fillcolor='rgba(81,207,102,0.1)'
+                    ))
+                    fig_tension.update_layout(
+                        height=220, template="plotly_dark",
+                        margin=dict(l=0, r=0, t=35, b=0),
+                        title="🧵 Fiber Tension (N)",
+                        yaxis_title="N"
+                    )
+                    st.plotly_chart(fig_tension, use_container_width=True)
+                    
+                    # --- Chart 3: Motor Current ---
+                    fig_current = go.Figure()
+                    fig_current.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['motor_current'],
+                        name='Motor Current', line=dict(color='#339af0', width=2),
+                        fill='tozeroy', fillcolor='rgba(51,154,240,0.1)'
+                    ))
+                    fig_current.update_layout(
+                        height=220, template="plotly_dark",
+                        margin=dict(l=0, r=0, t=35, b=0),
+                        title="⚡ Motor Current (A)",
+                        yaxis_title="A"
+                    )
+                    st.plotly_chart(fig_current, use_container_width=True)
+                    
+                    # --- Chart 4: Vibration (X, Y, Z) ---
+                    fig_vib = go.Figure()
+                    fig_vib.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['vibration_x'],
+                        name='Vib X', line=dict(color='#ffd43b', width=1.5)
+                    ))
+                    fig_vib.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['vibration_y'],
+                        name='Vib Y', line=dict(color='#ff922b', width=1.5)
+                    ))
+                    fig_vib.add_trace(go.Scatter(
+                        x=df_hist['timestamp'], y=df_hist['vibration_z'],
+                        name='Vib Z', line=dict(color='#cc5de8', width=2)
+                    ))
+                    fig_vib.update_layout(
+                        height=220, template="plotly_dark",
+                        margin=dict(l=0, r=0, t=35, b=0),
+                        title="📳 Vibration (X, Y, Z)",
+                        yaxis_title="g"
+                    )
+                    st.plotly_chart(fig_vib, use_container_width=True)
             
             with ann_col:
                 st.subheader("Defect Annotation")
@@ -273,6 +375,10 @@ with tab4:
         mi = ml.get("most_influential_sensor", "Unknown")
         cp = ml.get("contribution_percentage", 0)
         st.info(f"**Insights:** {mi} contributed {cp:.1f}% to this prediction.")
+        
+        model_note = ml.get("model_note", None)
+        if model_note:
+            st.caption(f"🧠 {model_note} — Note: DL models show feature magnitude-based attribution instead of SHAP values.")
         
         shap_vals = ml.get("shap_values", {})
         if shap_vals:
@@ -382,6 +488,87 @@ with tab6:
                             st.plotly_chart(fig, use_container_width=True)
                     else:
                         st.error("Failed to analyze G-Code.")
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+# -------------------------------------
+# TAB 7: DATA FUSION & COMPARISON
+# -------------------------------------
+with tab7:
+    st.header("Data Fusion & Comparison")
+    
+    col_comp, col_comb = st.columns(2)
+    
+    with col_comp:
+        st.subheader("1. Compare Manipulated Data")
+        st.markdown("Upload manipulated/external data (CSV) and compare it against an extracted experiment.")
+        
+        exps = fetch_json("experiments")
+        exp_id_options = [e['id'] for e in exps] if exps else [1]
+        target_exp_id = st.selectbox("Select Extracted Experiment to Compare Against", exp_id_options)
+        
+        manip_file = st.file_uploader("Upload Manipulated Data (CSV)", type=["csv"], key="manip_upload")
+        
+        if manip_file and st.button("Compare and Predict"):
+            with st.spinner("Comparing..."):
+                try:
+                    files = {"file": (manip_file.name, manip_file.getvalue(), "text/csv")}
+                    data = {"exp_id": str(target_exp_id)}
+                    response = requests.post(f"{API_URL}/ml/compare_and_predict", files=files, data=data)
+                    
+                    if response.status_code == 200:
+                        res_json = response.json()
+                        st.success("Comparison Complete!")
+                        
+                        stats = res_json.get("comparison_stats", {})
+                        if stats:
+                            df_stats = pd.DataFrame(stats).T
+                            st.markdown("#### Mean Values Comparison")
+                            st.dataframe(df_stats)
+                            
+                        csv_data = res_json.get("csv_data", "")
+                        df_res = pd.read_csv(io.StringIO(csv_data))
+                        
+                        if "predicted_defect" in df_res.columns:
+                            defect_counts = df_res["predicted_defect"].value_counts().reset_index()
+                            defect_counts.columns = ["Defect Type", "Count"]
+                            fig = px.bar(defect_counts, x="Defect Type", y="Count", title="Predicted Defects in Manipulated Data", color="Defect Type")
+                            fig.update_layout(template="plotly_dark")
+                            st.plotly_chart(fig, use_container_width=True)
+                            
+                        st.download_button("Download Annotated Manipulated Data", data=csv_data, file_name=f"compared_{manip_file.name}")
+                    else:
+                        st.error(f"Failed to compare. Error: {response.text}")
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+    with col_comb:
+        st.subheader("2. Combine Multi-Dimensional Data")
+        st.markdown("Upload multiple extracted data files from different objects/dimensions to combine and predict.")
+        
+        multi_files = st.file_uploader("Upload Multiple CSVs", type=["csv"], accept_multiple_files=True, key="multi_upload")
+        
+        if multi_files and st.button("Combine and Predict"):
+            with st.spinner("Combining datasets..."):
+                try:
+                    files = [("files", (f.name, f.getvalue(), "text/csv")) for f in multi_files]
+                    response = requests.post(f"{API_URL}/ml/combine_and_predict", files=files)
+                    
+                    if response.status_code == 200:
+                        st.success("Combination Complete!")
+                        
+                        df_combined = pd.read_csv(io.StringIO(response.text))
+                        st.markdown(f"**Total Records in Combined Data:** {len(df_combined)}")
+                        
+                        if "predicted_defect" in df_combined.columns and "source_dimension" in df_combined.columns:
+                            defect_dist = df_combined.groupby(["source_dimension", "predicted_defect"]).size().reset_index(name="Count")
+                            fig = px.bar(defect_dist, x="source_dimension", y="Count", color="predicted_defect", title="Defects per Object Dimension", barmode="stack")
+                            fig.update_layout(template="plotly_dark")
+                            st.plotly_chart(fig, use_container_width=True)
+                            
+                        st.download_button("Download Combined Dataset", data=response.text, file_name="combined_dimensions_predicted.csv")
+                    else:
+                        st.error("Failed to combine data.")
                 except Exception as e:
                     st.error(f"Error: {e}")
 

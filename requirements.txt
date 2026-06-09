@@ -9,3 +9,4 @@ scikit-learn
 xgboost
 shap
 plotly
+torch

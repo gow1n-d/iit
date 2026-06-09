@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, BackgroundTasks, UploadFile, File, Response, HTTPException
+from fastapi import FastAPI, Depends, BackgroundTasks, UploadFile, File, Response, HTTPException, Form
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
@@ -13,7 +13,7 @@ import subprocess
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.database import get_db, SensorData, Experiment, DefectAnnotation, AlertHistory, EngineeredFeatures
+from backend.database import get_db, SensorData, Experiment, DefectAnnotation, AlertHistory, EngineeredFeatures, reset_db
 from backend.schemas import (
     SensorDataResponse, PrintStats, LoggingState, 
     ExperimentCreate, ExperimentResponse, 
@@ -74,6 +74,15 @@ def set_logging_state(state: LoggingState):
     global LOGGING_ENABLED
     LOGGING_ENABLED = state.enabled
     return {"enabled": LOGGING_ENABLED}
+
+@app.delete("/api/control/reset")
+def hard_reset():
+    """Wipe all data and recreate tables for a fresh start."""
+    global LOGGING_ENABLED, ACTIVE_EXPERIMENT_ID
+    LOGGING_ENABLED = False
+    ACTIVE_EXPERIMENT_ID = None
+    reset_db()
+    return {"status": "Database has been completely reset."}
 
 # --- ANNOTATIONS ---
 @app.post("/api/annotations", response_model=AnnotationResponse)
@@ -307,6 +316,96 @@ async def analyze_gcode(file: UploadFile = File(...)):
         l["confidence_score"] = pred["confidence"]
         
     return {"status": "success", "total_layers": len(layers), "layers": layers}
+
+@app.post("/api/ml/compare_and_predict")
+async def compare_and_predict(exp_id: int = Form(...), file: UploadFile = File(...), db: Session = Depends(get_db)):
+    contents = await file.read()
+    manipulated_df = pd.read_csv(io.BytesIO(contents))
+    
+    records = db.query(SensorData).filter(SensorData.experiment_id == exp_id).all()
+    if not records:
+        raise HTTPException(status_code=404, detail="Experiment data not found")
+        
+    extracted_df = pd.DataFrame([{
+        "temperature": r.temperature,
+        "fiber_tension": r.fiber_tension,
+        "motor_current": r.motor_current,
+        "vibration_x": r.vibration_x,
+        "vibration_y": r.vibration_y,
+        "vibration_z": r.vibration_z
+    } for r in records])
+    
+    # Calculate stats for comparison
+    stats = {
+        "extracted": extracted_df.mean(numeric_only=True).to_dict(),
+        "manipulated": manipulated_df.mean(numeric_only=True).to_dict() if not manipulated_df.empty else {}
+    }
+    
+    results = []
+    confidences = []
+    for _, row in manipulated_df.iterrows():
+        data_dict = {
+            "temperature": float(row.get("temperature", 220.0)),
+            "fiber_tension": float(row.get("fiber_tension", 5.0)),
+            "motor_current": float(row.get("motor_current", 1.2)),
+            "vibration_x": float(row.get("vibration_x", 0.2)),
+            "vibration_y": float(row.get("vibration_y", 0.2)),
+            "vibration_z": float(row.get("vibration_z", 0.8))
+        }
+        pred = predict_defect(data_dict)
+        results.append(pred["defect_label"])
+        confidences.append(pred["confidence"])
+        
+    manipulated_df["predicted_defect"] = results
+    manipulated_df["confidence_score"] = confidences
+    
+    stream = io.StringIO()
+    manipulated_df.to_csv(stream, index=False)
+    
+    return {
+        "status": "success",
+        "comparison_stats": stats,
+        "csv_data": stream.getvalue()
+    }
+
+@app.post("/api/ml/combine_and_predict")
+async def combine_and_predict(files: List[UploadFile] = File(...)):
+    dfs = []
+    for file in files:
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+        df['source_dimension'] = file.filename
+        dfs.append(df)
+        
+    if not dfs:
+        raise HTTPException(status_code=400, detail="No files provided")
+        
+    combined_df = pd.concat(dfs, ignore_index=True)
+    
+    results = []
+    confidences = []
+    for _, row in combined_df.iterrows():
+        data_dict = {
+            "temperature": float(row.get("temperature", 220.0)),
+            "fiber_tension": float(row.get("fiber_tension", 5.0)),
+            "motor_current": float(row.get("motor_current", 1.2)),
+            "vibration_x": float(row.get("vibration_x", 0.2)),
+            "vibration_y": float(row.get("vibration_y", 0.2)),
+            "vibration_z": float(row.get("vibration_z", 0.8))
+        }
+        pred = predict_defect(data_dict)
+        results.append(pred["defect_label"])
+        confidences.append(pred["confidence"])
+        
+    combined_df["predicted_defect"] = results
+    combined_df["confidence_score"] = confidences
+    
+    stream = io.StringIO()
+    combined_df.to_csv(stream, index=False)
+    
+    response = Response(content=stream.getvalue(), media_type="text/csv")
+    response.headers["Content-Disposition"] = "attachment; filename=combined_dimensions_predicted.csv"
+    return response
 
 @app.get("/api/stats", response_model=PrintStats)
 def get_print_stats(db: Session = Depends(get_db)):

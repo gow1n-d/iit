@@ -103,6 +103,10 @@ def get_db():
     finally:
         db.close()
 
+def reset_db():
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+
 if __name__ == "__main__":
     init_db()
     print("Database initialized successfully.")
